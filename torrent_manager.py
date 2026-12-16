@@ -180,6 +180,15 @@ class TorrentManager:
 
                     if params:
                         params.save_path = save_path
+                        should_pause = meta.get("user_paused", False) or (
+                            meta.get("is_finished", False) and not meta.get("seed_enabled", False))
+                        params.flags &= ~lt.torrent_flags.auto_managed
+                        if should_pause:
+                            params.flags |= lt.torrent_flags.paused
+                        else:
+                            params.flags &= ~lt.torrent_flags.paused
+                        if meta.get("file_priorities") and params.ti:
+                            params.file_priorities = meta["file_priorities"]
                         handle = self.session.add_torrent(params)
                         self.handles[info_hash] = handle
 
@@ -187,16 +196,31 @@ class TorrentManager:
                         self._apply_priority(handle, meta.get("priority", "normal"))
 
                         # Appliquer l'état de pause / seed
-                        if meta.get("user_paused", False):
-                            handle.pause()
-                        elif meta.get("is_finished", False) and not meta.get("seed_enabled", False):
-                            handle.pause()
+                        if should_pause:
+                            self._hard_pause(handle)
                         else:
                             handle.resume()
+                        self._pending_prios = getattr(self, "_pending_prios", {})
+                        if meta.get("file_priorities") and not params.ti:
+                            self._pending_prios[info_hash] = meta["file_priorities"]
 
                         logger.info(f"Torrent restauré : {meta.get('name', info_hash)}")
                 except Exception as e:
                     logger.error(f"Échec restauration torrent {info_hash}: {e}")
+
+    @staticmethod
+    def _hard_pause(handle):
+        """Pause réelle : retire l'auto-gestion de file, sinon libtorrent relance le torrent tout seul."""
+        try:
+            handle.unset_flags(lt.torrent_flags.auto_managed)
+        except Exception:
+            pass
+        handle.pause()
+
+    @staticmethod
+    def _manual_flags(params):
+        params.flags &= ~lt.torrent_flags.auto_managed
+        return params
 
     def _apply_priority(self, handle, priority_str):
         prio_map = {
@@ -211,7 +235,7 @@ class TorrentManager:
         except Exception:
             pass
 
-    def add_magnet(self, uri: str, save_path: str = None, priority: str = "normal", auto_seed: bool = None) -> dict:
+    def add_magnet(self, uri: str, save_path: str = None, priority: str = "normal", auto_seed: bool = None, select_files: bool = False) -> dict:
         with self.lock:
             if not save_path:
                 save_path = self.settings["default_save_path"]
@@ -229,6 +253,7 @@ class TorrentManager:
                 except Exception:
                     pass
 
+            self._manual_flags(params)
             handle = self.session.add_torrent(params)
             info_hash = str(handle.info_hash())
 
@@ -246,6 +271,7 @@ class TorrentManager:
                 "is_finished": False,
                 "magnet_uri": uri,
                 "torrent_file_path": None,
+                "await_selection": bool(select_files),
                 "date_added": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "date_finished": None,
                 "total_downloaded": 0,
@@ -259,7 +285,7 @@ class TorrentManager:
             logger.info(f"Magnet ajouté : {name} ({info_hash})")
             return meta
 
-    def add_torrent_file(self, file_bytes: bytes, original_filename: str = "", save_path: str = None, priority: str = "normal", auto_seed: bool = None) -> dict:
+    def add_torrent_file(self, file_bytes: bytes, original_filename: str = "", save_path: str = None, priority: str = "normal", auto_seed: bool = None, select_files: bool = False) -> dict:
         with self.lock:
             if not save_path:
                 save_path = self.settings["default_save_path"]
@@ -285,6 +311,9 @@ class TorrentManager:
                 except Exception:
                     pass
 
+            self._manual_flags(params)
+            if select_files:
+                params.file_priorities = [0] * ti.num_files()
             handle = self.session.add_torrent(params)
             name = ti.name() or original_filename or f"Torrent_{info_hash[:10]}"
 
@@ -299,6 +328,8 @@ class TorrentManager:
                 "is_finished": False,
                 "magnet_uri": lt.make_magnet_uri(ti),
                 "torrent_file_path": torrent_path,
+                "await_selection": bool(select_files),
+                "selection_zeroed": bool(select_files),
                 "date_added": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "date_finished": None,
                 "total_downloaded": 0,
@@ -319,7 +350,7 @@ class TorrentManager:
             if not handle or not meta:
                 return False
             meta["user_paused"] = True
-            handle.pause()
+            self._hard_pause(handle)
             self.save_state()
             return True
 
@@ -363,7 +394,7 @@ class TorrentManager:
                 if st.progress >= 0.9999 or st.is_finished or st.is_seeding:
                     if not new_state:
                         # Stopper immédiatement le seed
-                        handle.pause()
+                        self._hard_pause(handle)
                     else:
                         # Réactiver le seed
                         meta["user_paused"] = False
@@ -541,6 +572,57 @@ class TorrentManager:
 
         return res
 
+    def get_files(self, info_hash: str) -> dict:
+        with self.lock:
+            handle = self.handles.get(info_hash)
+            meta = self.torrents.get(info_hash)
+            if not handle or not meta:
+                return {"found": False}
+            if not handle.has_metadata():
+                return {"found": True, "metadata": False, "files": []}
+            ti = handle.torrent_file()
+            fs = ti.files()
+            prios = list(handle.get_file_priorities())
+            try:
+                prog = list(handle.file_progress())
+            except Exception:
+                prog = [0] * fs.num_files()
+            files = []
+            for i in range(fs.num_files()):
+                try:
+                    if fs.file_flags(i) & lt.file_storage.flag_pad_file:
+                        continue  # fichiers de bourrage internes (torrents v2/hybrides)
+                except Exception:
+                    pass
+                size = fs.file_size(i)
+                files.append({
+                    "index": i,
+                    "path": fs.file_path(i).replace("\\", "/"),
+                    "size": size,
+                    "priority": prios[i] if i < len(prios) else 4,
+                    "progress": (prog[i] / size) if size else 1.0,
+                })
+            return {"found": True, "metadata": True, "name": ti.name(),
+                    "await_selection": meta.get("await_selection", False), "files": files}
+
+    def set_files(self, info_hash: str, wanted: list) -> bool:
+        """wanted : liste d'index de fichiers à télécharger (les autres sont ignorés)."""
+        with self.lock:
+            handle = self.handles.get(info_hash)
+            meta = self.torrents.get(info_hash)
+            if not handle or not meta or not handle.has_metadata():
+                return False
+            n = handle.torrent_file().num_files()
+            wanted = set(int(i) for i in wanted)
+            prios = [4 if i in wanted else 0 for i in range(n)]
+            handle.prioritize_files(prios)
+            meta["file_priorities"] = prios
+            meta["await_selection"] = False
+            if not meta.get("user_paused"):
+                handle.resume()
+            self.save_state()
+            return True
+
     def get_all_torrents(self) -> list:
         with self.lock:
             result = []
@@ -565,6 +647,16 @@ class TorrentManager:
                     continue
 
                 st = handle.status()
+
+                # Magnet en attente de sélection : rien ne se télécharge tant que l'utilisateur n'a pas choisi
+                if handle.has_metadata():
+                    pend = getattr(self, "_pending_prios", {}).pop(info_hash, None)
+                    if pend:
+                        handle.prioritize_files(pend)
+                    if meta.get("await_selection") and not meta.get("selection_zeroed"):
+                        handle.prioritize_files([0] * handle.torrent_file().num_files())
+                        meta["selection_zeroed"] = True
+                data["has_metadata"] = handle.has_metadata()
 
                 # Mise à jour du nom dès réception des métadonnées
                 if handle.has_metadata():
@@ -596,7 +688,7 @@ class TorrentManager:
                 # Détermination de l'état
                 user_paused = meta.get("user_paused", False)
                 seed_enabled = meta.get("seed_enabled", False)
-                is_finished = progress >= 0.9999 or st.is_finished
+                is_finished = (progress >= 0.9999 or st.is_finished) and not meta.get("await_selection")
 
                 if is_finished and not meta.get("is_finished"):
                     meta["is_finished"] = True
@@ -605,7 +697,10 @@ class TorrentManager:
                 state_code = "downloading"
                 state_label = "Téléchargement"
 
-                if user_paused:
+                if meta.get("await_selection") and handle.has_metadata():
+                    state_code = "select_files"
+                    state_label = "Choisir les fichiers"
+                elif user_paused:
                     state_code = "paused"
                     state_label = "En pause"
                 elif not handle.has_metadata():

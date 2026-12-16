@@ -111,3 +111,11 @@ Torrent-Studio/
 ## 📄 Licence
 
 Ce projet est distribué sous la licence **MIT**. Consultez le fichier [LICENSE](LICENSE) pour plus d'informations.
+
+---
+
+## 🆕 Nouveautés (déc. 2026)
+
+- **Pause fiable** : la pause est conservée au redémarrage de l'app (le torrent ne repart plus tout seul).
+- **Choix des fichiers** : à l'ajout d'un magnet ou d'un `.torrent`, l'arborescence s'affiche dès réception des métadonnées ; cochez les dossiers/fichiers voulus. Bouton **📂 Fichiers** pour modifier ensuite.
+- **Ouvrir les `.torrent` / magnet par défaut** : Paramètres → *Définir par défaut*, ou double-clic sur `Associer_Torrent_Magnet.bat` à l'installation.

@@ -51,6 +51,7 @@ from pydantic import BaseModel
 import uvicorn
 
 from torrent_manager import TorrentManager, TORRENTS_STORAGE
+import file_association
 
 def open_browser_window(url: str):
     """Ouvre l'URL dans le navigateur par défaut de manière garantie sous Windows."""
@@ -62,6 +63,38 @@ def open_browser_window(url: str):
         except Exception:
             pass
 
+def _forward_open_target(target: str, port: int) -> bool:
+    """Envoie un .torrent / magnet à l'instance déjà lancée. True si transmis."""
+    import json, urllib.request, uuid
+    base = f"http://127.0.0.1:{port}"
+    try:
+        if target.lower().startswith("magnet:"):
+            data = json.dumps({"magnet": target, "select_files": True}).encode()
+            req = urllib.request.Request(base + "/api/torrents/add-magnet", data=data,
+                                         headers={"Content-Type": "application/json"})
+        else:
+            p = Path(target)
+            boundary = uuid.uuid4().hex
+            body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{p.name}\"\r\n"
+                    f"Content-Type: application/x-bittorrent\r\n\r\n").encode() + p.read_bytes() + \
+                   f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"select_files\"\r\n\r\ntrue\r\n--{boundary}--\r\n".encode()
+            req = urllib.request.Request(base + "/api/torrents/add-file", data=body,
+                                         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        urllib.request.urlopen(req, timeout=10).read()
+        return True
+    except Exception as e:
+        log_msg(f"Transmission de {target} impossible : {e}")
+        return False
+
+
+def _open_target_when_ready(target: str, port: int):
+    import time
+    for _ in range(40):
+        time.sleep(0.5)
+        if _forward_open_target(target, port):
+            return
+
+
 def check_single_instance(port=5050):
     """
     Vérifie si une instance tourne déjà sur ce port.
@@ -72,6 +105,8 @@ def check_single_instance(port=5050):
     try:
         s.connect(("127.0.0.1", port))
         s.close()
+        if OPEN_TARGET:
+            _forward_open_target(OPEN_TARGET, port)
         open_browser_window(f"http://127.0.0.1:{port}")
         sys.exit(0)
     except (ConnectionRefusedError, OSError, socket.timeout):
@@ -92,12 +127,19 @@ app.add_middleware(
 
 tm = TorrentManager()
 
+# Fichier .torrent ou lien magnet passé par Windows (double-clic / association)
+OPEN_TARGET = next((a for a in sys.argv[1:] if a.lower().startswith("magnet:") or a.lower().endswith(".torrent")), None)
+
 # Models
 class MagnetRequest(BaseModel):
     magnet: str
     save_path: Optional[str] = None
     priority: Optional[str] = "normal"
     auto_seed: Optional[bool] = None
+    select_files: Optional[bool] = True
+
+class FileSelectionRequest(BaseModel):
+    wanted: List[int]
 
 class ActionRequest(BaseModel):
     hash: str
@@ -172,7 +214,8 @@ async def add_magnet(req: MagnetRequest):
             uri=uri,
             save_path=req.save_path,
             priority=req.priority or "normal",
-            auto_seed=req.auto_seed
+            auto_seed=req.auto_seed,
+            select_files=bool(req.select_files)
         )
         return {"success": True, "torrent": meta}
     except Exception as e:
@@ -183,7 +226,8 @@ async def add_torrent_file(
     file: UploadFile = File(...),
     save_path: Optional[str] = Form(None),
     priority: Optional[str] = Form("normal"),
-    auto_seed: Optional[bool] = Form(None)
+    auto_seed: Optional[bool] = Form(None),
+    select_files: Optional[bool] = Form(True)
 ):
     try:
         content = await file.read()
@@ -194,11 +238,35 @@ async def add_torrent_file(
             original_filename=file.filename,
             save_path=save_path,
             priority=priority,
-            auto_seed=auto_seed
+            auto_seed=auto_seed,
+            select_files=bool(select_files)
         )
         return {"success": True, "torrent": meta}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Échec de l'ajout du fichier .torrent : {str(e)}")
+
+@app.get("/api/torrents/{info_hash}/files")
+async def get_torrent_files(info_hash: str):
+    res = tm.get_files(info_hash)
+    if not res.get("found"):
+        raise HTTPException(status_code=404, detail="Torrent introuvable.")
+    return res
+
+@app.post("/api/torrents/{info_hash}/files")
+async def set_torrent_files(info_hash: str, req: FileSelectionRequest):
+    if not tm.set_files(info_hash, req.wanted):
+        raise HTTPException(status_code=409, detail="Métadonnées pas encore reçues.")
+    return {"success": True}
+
+@app.get("/api/file-association")
+async def file_association_status():
+
+    return {"registered": file_association.is_registered()}
+
+@app.post("/api/file-association")
+async def file_association_register():
+
+    return file_association.register()
 
 @app.post("/api/torrents/action")
 async def torrent_action(req: ActionRequest):
@@ -442,6 +510,9 @@ def start_server(host="127.0.0.1", port=5050, open_browser=True):
             log_msg(f"Ouverture du navigateur sur {url}...")
             open_browser_window(url)
         threading.Thread(target=_open, daemon=True).start()
+
+    if OPEN_TARGET:
+        threading.Thread(target=_open_target_when_ready, args=(OPEN_TARGET, port), daemon=True).start()
 
     log_msg("Lancement de uvicorn.run...")
     uvicorn.run(app, host=host, port=port, log_level="info")

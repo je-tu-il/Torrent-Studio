@@ -1376,6 +1376,15 @@
             </select>
           </div>
 
+          <!-- Association Windows .torrent / magnet -->
+          <div class="field-group">
+            <label class="field-label">Ouvrir les .torrent et liens magnet avec Torrent Studio</label>
+            <div class="input-with-action">
+              <span class="field-hint" id="assocStatus" style="flex:1; align-self:center;">Vérification…</span>
+              <button class="btn btn-secondary" id="assocBtn" type="button" onclick="registerAssociation()">Définir par défaut</button>
+            </div>
+          </div>
+
           <!-- Default save path -->
           <div class="field-group">
             <label class="field-label" for="settingDefaultSavePath">Dossier de téléchargement par défaut</label>
@@ -1430,6 +1439,28 @@
       <div class="modal-footer">
         <button class="btn btn-secondary" onclick="closeModal('deleteModal')">Annuler</button>
         <button class="btn btn-danger" id="confirmDeleteBtn">Supprimer</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- File Selection Modal -->
+  <div class="modal-backdrop" id="filesModal">
+    <div class="modal-box" style="max-width:760px; width:95%;">
+      <div class="modal-header">
+        <h3 id="filesModalTitle">Choisir les fichiers</h3>
+        <button class="modal-close" onclick="closeModal('filesModal')">×</button>
+      </div>
+      <div class="modal-body">
+        <div style="display:flex; gap:8px; margin-bottom:10px; align-items:center;">
+          <button class="btn btn-secondary btn-sm" type="button" onclick="filesSelectAll(true)">Tout cocher</button>
+          <button class="btn btn-secondary btn-sm" type="button" onclick="filesSelectAll(false)">Tout décocher</button>
+          <span id="filesSelSummary" style="margin-left:auto; font-size:0.8rem; color:var(--text-muted,#94a3b8);"></span>
+        </div>
+        <div id="filesTree" style="max-height:55vh; overflow:auto; font-size:0.85rem; border:1px solid rgba(255,255,255,.08); border-radius:8px; padding:8px;"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal('filesModal')">Plus tard</button>
+        <button class="btn btn-primary" id="filesConfirmBtn" onclick="confirmFileSelection()">Télécharger la sélection</button>
       </div>
     </div>
   </div>
@@ -1556,6 +1587,7 @@
         appState.stats = data.stats || {};
         updateGlobalStatsUI();
         renderTorrentsList();
+        checkPendingSelections();
       } catch (err) {
         console.warn("fetchTorrents error:", err);
       }
@@ -1741,6 +1773,10 @@
                     Pause
                   </button>
                 `}
+                ${t.has_metadata ? `
+                  <button class="btn ${t.state === 'select_files' ? 'btn-primary' : 'btn-secondary'} btn-sm" onclick="openFilesModal('${t.hash}')" title="Choisir les fichiers à télécharger">
+                    📂 Fichiers
+                  </button>` : ''}
                 <button class="btn btn-danger btn-sm" onclick="promptDelete('${t.hash}', '${escapeHtml(t.name).replace(/'/g, "\\'")}')" title="Supprimer ce torrent">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
                   Supprimer
@@ -1751,6 +1787,102 @@
         `;
       }).join('');
     }
+
+    // ===== Sélection des fichiers (arborescence) =====
+    let filesModalHash = null, filesData = [];
+    const autoOpenedSelection = new Set();
+
+    function checkPendingSelections() {
+      if (document.getElementById('filesModal').classList.contains('active')) return;
+      const t = (appState.torrents || []).find(x => x.state === 'select_files' && !autoOpenedSelection.has(x.hash));
+      if (t) { autoOpenedSelection.add(t.hash); openFilesModal(t.hash); }
+    }
+
+    async function openFilesModal(hash) {
+      const res = await fetch(`/api/torrents/${hash}/files`);
+      const d = await res.json();
+      if (!d.metadata) { showToast("Métadonnées en cours de récupération, réessayez dans quelques secondes.", "info"); return; }
+      filesModalHash = hash; filesData = d.files;
+      document.getElementById('filesModalTitle').textContent = 'Choisir les fichiers — ' + d.name;
+      // Arbre dossiers -> fichiers
+      const root = { dirs: {}, files: [] };
+      d.files.forEach(f => {
+        const parts = f.path.split('/'); let node = root;
+        parts.slice(0, -1).forEach(p => { node = node.dirs[p] = node.dirs[p] || { dirs: {}, files: [] }; });
+        node.files.push(f);
+      });
+      const fresh = d.await_selection;
+      const renderNode = (node, depth) => {
+        let html = '';
+        Object.keys(node.dirs).sort().forEach(name => {
+          html += `<details open style="margin-left:${depth ? 14 : 0}px"><summary style="cursor:pointer; padding:3px 0;">
+                     <input type="checkbox" class="dir-chk" onclick="event.stopPropagation()" onchange="toggleDir(this)"> 📁 ${escapeHtml(name)}</summary>
+                     <div>${renderNode(node.dirs[name], depth + 1)}</div></details>`;
+        });
+        node.files.sort((a, b) => a.path.localeCompare(b.path)).forEach(f => {
+          const checked = fresh || f.priority > 0;
+          const pct = Math.round((f.progress || 0) * 100);
+          html += `<label style="display:flex; gap:8px; align-items:center; padding:3px 0; margin-left:${depth ? 14 : 0}px; cursor:pointer;">
+                     <input type="checkbox" class="file-chk" data-index="${f.index}" data-size="${f.size}" ${checked ? 'checked' : ''} onchange="updateFilesSummary()">
+                     <span style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">📄 ${escapeHtml(f.path.split('/').pop())}</span>
+                     <span style="opacity:.7; font-variant-numeric:tabular-nums;">${formatBytes(f.size)}${pct ? ' · ' + pct + '%' : ''}</span>
+                   </label>`;
+        });
+        return html;
+      };
+      document.getElementById('filesTree').innerHTML = renderNode(root, 0);
+      updateFilesSummary();
+      openModal('filesModal');
+    }
+
+    function toggleDir(chk) {
+      chk.closest('details').querySelectorAll('.file-chk, .dir-chk').forEach(c => c.checked = chk.checked);
+      updateFilesSummary();
+    }
+
+    function filesSelectAll(v) {
+      document.querySelectorAll('#filesTree input[type=checkbox]').forEach(c => c.checked = v);
+      updateFilesSummary();
+    }
+
+    function updateFilesSummary() {
+      const all = [...document.querySelectorAll('#filesTree .file-chk')];
+      const sel = all.filter(c => c.checked);
+      const size = sel.reduce((a, c) => a + Number(c.dataset.size), 0);
+      document.getElementById('filesSelSummary').textContent = `${sel.length}/${all.length} fichiers · ${formatBytes(size)}`;
+      document.querySelectorAll('#filesTree details').forEach(det => {
+        const files = [...det.querySelectorAll('.file-chk')];
+        const dc = det.querySelector(':scope > summary .dir-chk');
+        const n = files.filter(c => c.checked).length;
+        dc.checked = n === files.length; dc.indeterminate = n > 0 && n < files.length;
+      });
+    }
+
+    async function confirmFileSelection() {
+      const wanted = [...document.querySelectorAll('#filesTree .file-chk')].filter(c => c.checked).map(c => Number(c.dataset.index));
+      if (!wanted.length) { showToast("Sélectionnez au moins un fichier.", "error"); return; }
+      const res = await fetch(`/api/torrents/${filesModalHash}/files`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ wanted })
+      });
+      if (res.ok) { showToast(`${wanted.length} fichier(s) sélectionné(s), téléchargement lancé.`, "success"); closeModal('filesModal'); fetchTorrents(); }
+      else showToast("Impossible d'appliquer la sélection.", "error");
+    }
+
+    // ===== Association Windows =====
+    async function refreshAssociation() {
+      try {
+        const d = await (await fetch('/api/file-association')).json();
+        document.getElementById('assocStatus').textContent = d.registered
+          ? '✅ Torrent Studio ouvre déjà les .torrent et magnet.'
+          : 'Torrent Studio n’est pas l’application par défaut.';
+      } catch (e) {}
+    }
+    async function registerAssociation() {
+      const d = await (await fetch('/api/file-association', { method: 'POST' })).json();
+      showToast(d.success ? 'Association enregistrée. ' + (d.note || '') : 'Échec : ' + (d.error || ''), d.success ? 'success' : 'error');
+      refreshAssociation();
+    }
+    refreshAssociation();
 
     function renderHistoryTable() {
       const tbody = document.getElementById('historyTableBody');

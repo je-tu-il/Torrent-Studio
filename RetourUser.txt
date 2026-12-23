@@ -1,4 +1,8 @@
 Il faudrait ajouter les fonctionnalités de base d'un torrent : la pause/bug beaucoup, la possibilité d'ouvrir directement les .torrent par défaut avec notre application, on peut configurer ça à l'installation, et surtout quand je mets un magnet, je peux voir l'arborescence et sélectionner quel fichier je veux télécharger. 
-La pause ne marche pas quand je relance l'app que ca soit en pause ou lecture ca continue de telecharger
 
-[FAIT 2026-12-16] Pause persistante (auto-managed retiré, état restauré en pause), sélection des fichiers par arborescence (magnet + .torrent), association .torrent/magnet (Paramètres ou Associer_Torrent_Magnet.bat).
+
+Voir l'historique meme des trucs supprime
+Activer le clic droit pour pouvoir changer la vitesse pause 
+Ajouter l'option telecharger le torrent ou copier le magnet 
+
+Pour le YGGDex il faudrais aussi ajouter ce menu clic droit
